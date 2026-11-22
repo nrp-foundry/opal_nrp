@@ -1,11 +1,11 @@
-//! Plays a DRO, IMF, WLF or HSC file into a `.wav` file, as opal's example player plays one
-//! to the speakers.
+//! Plays a DRO, IMF, WLF, HSC, CMF or VGM (or `.vgz`, with `--features vgz`) file into a
+//! `.wav` file, as opal's example player plays one to the speakers.
 //!
 //!   player [--rate <hz>] [--seconds <n>] <song> [<out.wav>]
 //!
 //!   --rate <hz>     the IMF replay rate (280, 560 or 700, say); by default 700 for .wlf and
 //!                   560 for .imf, and ignored by the other formats
-//!   --seconds <n>   how long to play a song that loops (an HSC module), 120 by default
+//!   --seconds <n>   maximum playback duration in seconds (120 by default, up to 24,347 s)
 //!
 //! The sound is written at 44,100 Hz, to `<song>.wav` if no name is given.
 
@@ -14,17 +14,29 @@ use std::process::ExitCode;
 use opal_nrp::music::Player;
 
 const SAMPLE_RATE: u32 = 44_100;
+const BYTES_PER_FRAME: u64 = 4;
+const WAV_RIFF_OVERHEAD: u32 = 36;
+/// Maximum stereo frames that fit in a standard 32-bit RIFF WAV file (`(u32::MAX - 36) / 4`).
+const MAX_WAV_FRAMES: u64 = (u32::MAX - WAV_RIFF_OVERHEAD) as u64 / BYTES_PER_FRAME;
+const MAX_SECONDS: u32 = (MAX_WAV_FRAMES / SAMPLE_RATE as u64) as u32;
 
 fn usage() {
     eprintln!("usage: player [--rate <hz>] [--seconds <n>] <song> [<out.wav>]");
 }
 
-/// A `.wav` file of interleaved 16-bit stereo `samples`.
-fn wav(samples: &[i16]) -> Vec<u8> {
-    let data_len = (samples.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + samples.len() * 2);
+/// A `.wav` file of interleaved 16-bit stereo `samples`, or `None` if `samples` exceeds the
+/// 32-bit RIFF size ceiling.
+fn wav(samples: &[i16]) -> Option<Vec<u8>> {
+    // Only write complete stereo sample pairs.
+    let even_len = samples.len() & !1;
+    let samples = &samples[..even_len];
+    let byte_len = samples.len().checked_mul(2)?;
+    let data_len = u32::try_from(byte_len).ok()?;
+    let riff_len = WAV_RIFF_OVERHEAD.checked_add(data_len)?;
+
+    let mut out = Vec::with_capacity(44usize.checked_add(byte_len)?);
     out.extend(b"RIFF");
-    out.extend((36 + data_len).to_le_bytes());
+    out.extend(riff_len.to_le_bytes());
     out.extend(b"WAVEfmt ");
     out.extend(16u32.to_le_bytes());
     out.extend(1u16.to_le_bytes()); // PCM
@@ -38,7 +50,7 @@ fn wav(samples: &[i16]) -> Vec<u8> {
     for sample in samples {
         out.extend(sample.to_le_bytes());
     }
-    out
+    Some(out)
 }
 
 fn main() -> ExitCode {
@@ -60,6 +72,12 @@ fn main() -> ExitCode {
                     }
                     imf_rate = Some(value);
                 } else {
+                    if value > MAX_SECONDS {
+                        eprintln!(
+                            "player: --seconds value {value} exceeds 32-bit WAV limit ({MAX_SECONDS} s)"
+                        );
+                        return ExitCode::FAILURE;
+                    }
                     seconds = value;
                 }
             }
@@ -111,15 +129,24 @@ fn main() -> ExitCode {
         println!("player: IMF replay rate {} Hz ({how})", player.imf_rate());
     }
 
-    // (A song that does not loop plays to its end; any song stops at the limit.)
-    let limit = u64::from(seconds) * u64::from(SAMPLE_RATE);
+    // (A song that does not loop plays to its exact end without buffer-boundary padding;
+    // any song stops at the frame limit.)
+    let limit = (u64::from(seconds) * u64::from(SAMPLE_RATE)).min(MAX_WAV_FRAMES);
     let mut samples = Vec::new();
     let mut buffer = [0i16; 2 * 1024];
-    while !player.is_finished() && (samples.len() as u64) < 2 * limit {
-        player.fill(&mut buffer);
-        samples.extend_from_slice(&buffer);
+    while !player.is_finished() && (samples.len() as u64 / 2) < limit {
+        let remaining = limit - (samples.len() as u64 / 2);
+        let chunk = usize::try_from(remaining.min(1024)).unwrap_or(1024);
+        let before = player.position_frames();
+        player.fill(&mut buffer[..2 * chunk]);
+        let produced = (player.position_frames() - before) as usize;
+        samples.extend_from_slice(&buffer[..2 * produced]);
     }
-    if let Err(error) = std::fs::write(&out, wav(&samples)) {
+    let Some(wav_bytes) = wav(&samples) else {
+        eprintln!("player: output exceeds 32-bit WAV size limit");
+        return ExitCode::FAILURE;
+    };
+    if let Err(error) = std::fs::write(&out, wav_bytes) {
         eprintln!("player: cannot write '{out}': {error}");
         return ExitCode::FAILURE;
     }
@@ -128,4 +155,28 @@ fn main() -> ExitCode {
         samples.len() as f64 / 2.0 / f64::from(SAMPLE_RATE)
     );
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wav_writes_exact_header_and_no_padding() {
+        let samples = [100i16, -100, 200, -200, 300]; // trailing odd sample ignored
+        let bytes = wav(&samples).unwrap();
+        assert_eq!(bytes.len(), 44 + 8);
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 36 + 8);
+        assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 8);
+    }
+
+    #[test]
+    fn max_seconds_fits_within_32_bit_riff_wav() {
+        assert_eq!(MAX_SECONDS, 24_347);
+        let max_bytes = u64::from(MAX_SECONDS) * u64::from(SAMPLE_RATE) * BYTES_PER_FRAME;
+        assert!(max_bytes + u64::from(WAV_RIFF_OVERHEAD) <= u64::from(u32::MAX));
+        let overflow_bytes = u64::from(MAX_SECONDS + 1) * u64::from(SAMPLE_RATE) * BYTES_PER_FRAME;
+        assert!(overflow_bytes + u64::from(WAV_RIFF_OVERHEAD) > u64::from(u32::MAX));
+    }
 }
