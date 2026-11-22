@@ -1,7 +1,6 @@
 # Proper names that clippy's doc_markdown lint would otherwise take for code to put in
 # backticks; ".." keeps clippy's own list.
 doc-valid-idents = [
-    "OpenEXR", "OpenEXRCore", "DreamWorks", "CbCr", "YCbCr", "DirectX", "GitHub", "PowerPC",
-    "MacOS", "ImageMagick", "FreeImage", "LibTIFF", "ZStandard", "KTX2", "YMF262", "YM3812",
-    "AdLib", "DOSBox", "HSCOBJ", "HSCPLAY", "..",
+    "GitHub", "YMF262", "YM3812", "YM3526", "YM2612", "AdLib", "AdPlug", "DOSBox", "HSCOBJ",
+    "HSCPLAY", "SoundBlaster", "SBFMDRV", "VGMPlay", "..",
 ]
