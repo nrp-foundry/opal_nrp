@@ -19,13 +19,15 @@ as a game of the time did, and take stereo samples at your game's own rate.
 - **The whole chip.** Two- and four-operator FM, all eight waveforms, the tremolo and vibrato,
   the rhythm instruments with their noise, the timers and the status register.
 
-- **Music files.** `music::Player` plays DOSBox's DRO captures, id Software's IMF and WLF
-  music, and HSC-Tracker modules, as opal's example player does.
+- **Music files.** `music::Player` plays DOSBox's DRO captures (v0.1 and v2.0), id Software's
+  IMF and WLF music, HSC-Tracker modules, Creative Music Format (CMF) files, and VGM logs
+  (plus `.vgz` with the optional `vgz` feature), with seeking, rewinding, and loop limits.
 
-- **Fast.** 39 times real time on one core with all 18 channels sounding, in 23% to 27%
-  less time than opal built by gcc or clang (see [Performance](docs/performance.md)).
+- **Fast.** 39+ times real time on one core with all 18 channels sounding, in less time than
+  opal built by gcc or clang (see [Performance](docs/performance.md)).
 
-- **Zero dependencies.** Standard library only: no C compiler, no build script.
+- **`no_std` + `alloc` with zero default dependencies.** Works in `no_std` environments out of
+  the box: no C compiler, no build script.
 
 - **No `unsafe` code.** Enforced by `#![forbid(unsafe_code)]`.
 

@@ -149,9 +149,11 @@ own:
 
 | Format | Files | Told by | Ends |
 |---|---|---|---|
-| DRO | DOSBox's captures of a game's music (version 1) | its signature | at its end |
+| DRO | DOSBox's captures of a game's music (versions 0.1 and 2.0) | its `"DBRAWOPL"` signature | at its end |
 | IMF | id Software's music (Wolfenstein 3-D, Commander Keen; `.imf`, `.wlf`) | its name | at its end |
-| HSC | HSC-Tracker modules | its name | never: it loops |
+| HSC | HSC-Tracker modules | its name | loops (or stops at `set_max_loops`) |
+| CMF | Creative Labs' SoundBlaster music (`.cmf`) | its `"CTMF"` signature | at its end |
+| VGM | Video Game Music logs (`.vgm`, or `.vgz` with the `vgz` feature) | its `"Vgm "` signature | at its end, or loops when its header sets a loop offset |
 
 ```rust
 use opal_nrp::music::Player;
@@ -189,18 +191,20 @@ cargo run --release --example player -- song.dro
 
 ## Differences from opal
 
-- **No visualiser state.** opal's `Opal` struct exposes its channels and operators (their
-  envelope stages, attenuation and routing) for visualisers to draw. opal_nrp keeps its
-  state private and works out the routing when registers are written rather than at every
-  sample, so it has none of those fields; the sound is the same.
+- **Read-only inspection.** opal's `Opal` struct exposes mutable channel and operator fields
+  for visualisers. opal_nrp keeps its synthesis invariants private and works out routing when
+  registers are written rather than at every sample, exposing clean snapshots through
+  `Opal::channel_state`, `Opal::operator_state`, `Opal::register`, and `Opal::registers`.
 
 - **Sample rates are `u32`.** 0 still selects the chip's own rate; opal's negative rates,
   which also select it, cannot be given.
 
-- **Additions.** `Opal::fill` and `Opal::fill_f32` fill a buffer of stereo samples, and
-  `Default` makes a chip at its own rate.
+- **Additions.** `Opal` is `#![no_std]` (with `alloc`), provides `fill`, `fill_f32`,
+  `fill_planar_f32`, `reset`, per-channel muting (`set_channel_muted`), and compact save-state
+  serialization (`to_bytes` / `from_bytes`).
 
 - **The players' readers are a module.** opal keeps them in its example player, which plays
-  through miniaudio; here they are `music::Player`, and the example writes a `.wav` file.
-  A `Player` given a rate of 0 plays at the chip's own rate in every format, where opal's DRO
-  and IMF readers would count no time.
+  through miniaudio; here they are `music::Player` (adding DRO v2.0, CMF, VGM/VGZ,
+  `from_slice`, `rewind`, `seek_frames`, and `set_max_loops`), and the example writes a
+  `.wav` file. A `Player` given a rate of 0 plays at the chip's own rate in every format,
+  where opal's DRO and IMF readers would count no time.

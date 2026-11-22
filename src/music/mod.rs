@@ -1,5 +1,6 @@
-//! Playing the music files of the time: DOSBox's DRO captures (version 1), HSC-Tracker
-//! modules, and id Software's IMF and WLF files.
+//! Playing the music files of the time: DOSBox's DRO captures (versions 0.1 and 2.0),
+//! HSC-Tracker modules, id Software's IMF and WLF files, Creative Labs' CMF files, and VGM
+//! logs (plus `.vgz` with the `vgz` Cargo feature).
 //!
 //! A [`Player`] owns a chip and a song, and fills a game's audio buffers as opal's example
 //! player fills its device's.
@@ -18,39 +19,55 @@
 //! }
 //! ```
 
+mod cmf;
 mod dro;
 mod hsc;
 mod imf;
+mod vgm;
 
-use crate::{OPL3_SAMPLE_RATE, Opal};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::{Opal, clamp_sample_rate};
 
 /// How long the chip plays on after a song that does not loop has ended, in milliseconds.
 const TAIL_MS: u32 = 250;
 
-/// The most steps that move no time a [`Player::fill`] takes before it lets time pass.
+/// The most consecutive steps that move no time a [`Player::fill`] takes before it lets time
+/// pass.
 const STEP_STALL_LIMIT: u32 = 1024;
 
 /// The kinds of file a [`Player`] reads.
+#[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
-    /// DOSBox's raw OPL capture, version 1 (a `.dro` file), told by its signature.
+    /// DOSBox's raw OPL capture, version 0.1 or 2.0 (a `.dro` file), told by its `"DBRAWOPL"`
+    /// signature.
     Dro,
     /// An HSC-Tracker module (a `.hsc` file), told by its name, since it has no signature. It
-    /// loops.
+    /// loops unless capped by [`Player::set_max_loops`].
     Hsc,
     /// id Software's music, as in Wolfenstein 3-D and Commander Keen (a `.imf` or `.wlf`
     /// file), told by its name.
     Imf,
+    /// Creative Labs' Creative Music Format (a `.cmf` file), told by its `"CTMF"` signature.
+    Cmf,
+    /// Video Game Music log (a `.vgm` file, or gzip-compressed `.vgz` when the `vgz` feature
+    /// is enabled), told by its `"Vgm "` signature. Loops when its header sets a loop offset.
+    Vgm,
 }
 
 impl Format {
-    /// The format's name, as opal's player prints it.
+    /// The format's short uppercase name, as opal's player prints it.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Format::Dro => "DRO",
             Format::Hsc => "HSC",
             Format::Imf => "IMF",
+            Format::Cmf => "CMF",
+            Format::Vgm => "VGM",
         }
     }
 }
@@ -59,13 +76,13 @@ impl Format {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct UnknownFormat;
 
-impl std::fmt::Display for UnknownFormat {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("not a recognized format (DRO, HSC, IMF)")
+impl fmt::Display for UnknownFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not a recognized format (DRO, HSC, IMF, CMF, VGM)")
     }
 }
 
-impl std::error::Error for UnknownFormat {}
+impl core::error::Error for UnknownFormat {}
 
 /// What a song does next.
 struct Step {
@@ -90,10 +107,13 @@ impl Step {
 }
 
 /// A song being played.
+#[derive(Clone)]
 enum Song {
     Dro(dro::Dro),
     Hsc(Box<hsc::Hsc>),
     Imf(imf::Imf),
+    Cmf(Box<cmf::Cmf>),
+    Vgm(vgm::Vgm),
 }
 
 impl Song {
@@ -102,15 +122,42 @@ impl Song {
             Song::Dro(song) => song.step(chip),
             Song::Hsc(song) => song.step(chip),
             Song::Imf(song) => song.step(chip),
+            Song::Cmf(song) => song.step(chip),
+            Song::Vgm(song) => song.step(chip),
         }
     }
 
     const fn loops(&self) -> bool {
-        matches!(self, Song::Hsc(_))
+        match self {
+            Song::Hsc(_) => true,
+            Song::Vgm(song) => song.loops(),
+            Song::Dro(_) | Song::Imf(_) | Song::Cmf(_) => false,
+        }
+    }
+
+    fn set_sample_rate(&mut self, sample_rate: u32) {
+        match self {
+            Song::Dro(song) => song.set_sample_rate(sample_rate),
+            Song::Hsc(song) => song.set_sample_rate(sample_rate),
+            Song::Imf(song) => song.set_sample_rate(sample_rate),
+            Song::Cmf(song) => song.set_sample_rate(sample_rate),
+            Song::Vgm(song) => song.set_sample_rate(sample_rate),
+        }
+    }
+
+    fn rewind(&mut self, chip: &mut Opal) {
+        match self {
+            Song::Dro(song) => song.rewind(chip),
+            Song::Hsc(song) => song.rewind(chip),
+            Song::Imf(song) => song.rewind(),
+            Song::Cmf(song) => song.rewind(chip),
+            Song::Vgm(song) => song.rewind(),
+        }
     }
 }
 
 /// A chip playing a song.
+#[derive(Clone)]
 pub struct Player {
     chip: Opal,
     song: Song,
@@ -122,8 +169,38 @@ pub struct Player {
     lag: u64,
     /// Frames left to play after the end.
     tail: u64,
+    loop_count: u64,
+    max_loops: Option<u64>,
+    frames_played: u64,
     ended: bool,
     finished: bool,
+}
+
+impl fmt::Debug for Player {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Player")
+            .field("format", &self.format)
+            .field("sample_rate", &self.chip.sample_rate())
+            .field("imf_rate", &self.imf_rate)
+            .field("loops", &self.loops())
+            .field("loop_count", &self.loop_count)
+            .field("max_loops", &self.max_loops)
+            .field("position_frames", &self.frames_played)
+            .field("is_finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
+const fn tail_frames(sample_rate: u32) -> u64 {
+    (TAIL_MS as u64 * sample_rate as u64 + 500) / 1000
+}
+
+fn rescale_frames(frames: u64, old_rate: u32, new_rate: u32) -> u64 {
+    if old_rate == new_rate || frames == 0 {
+        return frames;
+    }
+    ((u128::from(frames) * u128::from(new_rate) + u128::from(old_rate / 2)) / u128::from(old_rate))
+        as u64
 }
 
 impl Player {
@@ -136,6 +213,54 @@ impl Player {
     /// [`UnknownFormat`] for a file that is none of the formats.
     pub fn new(name: &str, data: Vec<u8>, sample_rate: u32) -> Result<Player, UnknownFormat> {
         Player::with_imf_rate(name, data, sample_rate, None)
+    }
+
+    /// A player built from a borrowed byte slice `data` for any signature-identified format
+    /// (`DRO`, `CMF`, `VGM`, or `.vgz` when the `vgz` feature is enabled), making samples at
+    /// `sample_rate` Hz (0 for the chip's own rate).
+    ///
+    /// Formats without a magic header (`IMF`, `WLF`, and `HSC`) require a filename; use
+    /// [`Player::new`] or [`Player::with_imf_rate`] for those.
+    ///
+    /// # Errors
+    ///
+    /// [`UnknownFormat`] if `data` does not carry a recognized format signature.
+    pub fn from_slice(data: &[u8], sample_rate: u32) -> Result<Player, UnknownFormat> {
+        let sample_rate = clamp_sample_rate(sample_rate);
+        let mut chip = Opal::new(sample_rate);
+        let (song, format) = if dro::Dro::matches(data) {
+            (
+                Song::Dro(dro::Dro::new(data.to_vec(), sample_rate, &mut chip)),
+                Format::Dro,
+            )
+        } else if cmf::Cmf::matches(data) {
+            (
+                Song::Cmf(Box::new(cmf::Cmf::new(
+                    data.to_vec(),
+                    sample_rate,
+                    &mut chip,
+                ))),
+                Format::Cmf,
+            )
+        } else if vgm::Vgm::matches(data) {
+            (
+                Song::Vgm(vgm::Vgm::new(data.to_vec(), sample_rate)),
+                Format::Vgm,
+            )
+        } else {
+            #[cfg(feature = "vgz")]
+            if let Some(decompressed) = vgm::Vgm::try_decompress_vgz(data) {
+                return Ok(Player::build(
+                    chip,
+                    Song::Vgm(vgm::Vgm::new(decompressed, sample_rate)),
+                    Format::Vgm,
+                    0,
+                    sample_rate,
+                ));
+            }
+            return Err(UnknownFormat);
+        };
+        Ok(Player::build(chip, song, format, 0, sample_rate))
     }
 
     /// As [`Player::new`], with an IMF or WLF file replayed at `imf_rate` Hz where it is
@@ -151,29 +276,48 @@ impl Player {
         sample_rate: u32,
         imf_rate: Option<u32>,
     ) -> Result<Player, UnknownFormat> {
-        let sample_rate = if sample_rate == 0 {
-            OPL3_SAMPLE_RATE
-        } else {
-            sample_rate
-        };
+        let sample_rate = clamp_sample_rate(sample_rate);
         let mut chip = Opal::new(sample_rate);
         let (song, format, imf_rate) = if dro::Dro::matches(&data) {
             let song = dro::Dro::new(data, sample_rate, &mut chip);
             (Song::Dro(song), Format::Dro, 0)
-        } else if hsc::Hsc::matches(name, &data) {
-            let song = hsc::Hsc::new(data, sample_rate, &mut chip);
-            (Song::Hsc(Box::new(song)), Format::Hsc, 0)
-        } else if let Some(rate) = imf::Imf::rate_for(name, &data) {
-            let rate = imf_rate.filter(|&rate| rate != 0).unwrap_or(rate);
-            (
-                Song::Imf(imf::Imf::new(&data, sample_rate, rate)),
-                Format::Imf,
-                rate,
-            )
+        } else if cmf::Cmf::matches(&data) {
+            let song = cmf::Cmf::new(data, sample_rate, &mut chip);
+            (Song::Cmf(Box::new(song)), Format::Cmf, 0)
+        } else if vgm::Vgm::matches(&data) {
+            let song = vgm::Vgm::new(data, sample_rate);
+            (Song::Vgm(song), Format::Vgm, 0)
         } else {
-            return Err(UnknownFormat);
+            #[cfg(feature = "vgz")]
+            if let Some(decompressed) = vgm::Vgm::try_decompress_vgz(&data) {
+                drop(data);
+                return Ok(Player::build(
+                    chip,
+                    Song::Vgm(vgm::Vgm::new(decompressed, sample_rate)),
+                    Format::Vgm,
+                    0,
+                    sample_rate,
+                ));
+            }
+            if hsc::Hsc::matches(name, &data) {
+                let song = hsc::Hsc::new(data, sample_rate, &mut chip);
+                (Song::Hsc(Box::new(song)), Format::Hsc, 0)
+            } else if let Some(rate) = imf::Imf::rate_for(name, &data) {
+                let rate = imf_rate.filter(|&rate| rate != 0).unwrap_or(rate);
+                (
+                    Song::Imf(imf::Imf::new(data, sample_rate, rate)),
+                    Format::Imf,
+                    rate,
+                )
+            } else {
+                return Err(UnknownFormat);
+            }
         };
 
+        Ok(Player::build(chip, song, format, imf_rate, sample_rate))
+    }
+
+    fn build(chip: Opal, song: Song, format: Format, imf_rate: u32, sample_rate: u32) -> Player {
         let mut player = Player {
             chip,
             song,
@@ -181,18 +325,39 @@ impl Player {
             imf_rate,
             wait: 0,
             lag: 0,
-            tail: (u64::from(TAIL_MS) * u64::from(sample_rate) + 500) / 1000,
+            tail: tail_frames(sample_rate),
+            loop_count: 0,
+            max_loops: None,
+            frames_played: 0,
             ended: false,
             finished: false,
         };
+        player.prime_opening_step();
+        player
+    }
+
+    fn prime_opening_step(&mut self) {
         // (The song's opening writes land before the first sample.)
-        let step = player.song.step(&mut player.chip);
-        player.wait = step.frames;
-        player.ended = step.done && !player.song.loops();
-        if player.ended {
-            player.chip.flush();
+        let step = self.song.step(&mut self.chip);
+        self.wait = step.frames;
+        if step.done {
+            if self.can_loop() {
+                self.loop_count += 1;
+            } else {
+                self.ended = true;
+                self.chip.flush();
+            }
         }
-        Ok(player)
+    }
+
+    const fn can_loop(&self) -> bool {
+        if !self.song.loops() {
+            return false;
+        }
+        match self.max_loops {
+            None => true,
+            Some(limit) => self.loop_count < limit,
+        }
     }
 
     /// The file's format.
@@ -201,16 +366,112 @@ impl Player {
         self.format
     }
 
+    /// The effective output sample rate, in Hz.
+    #[must_use]
+    pub const fn sample_rate(&self) -> u32 {
+        self.chip.sample_rate()
+    }
+
+    /// Changes the output sample rate, in Hz (0 for [`OPL3_SAMPLE_RATE`](crate::OPL3_SAMPLE_RATE)),
+    /// keeping the chip, the song's timing, and any remaining wait/tail frames synchronized.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let old_rate = self.chip.sample_rate();
+        let new_rate = clamp_sample_rate(sample_rate);
+        self.chip.set_sample_rate(new_rate);
+        self.song.set_sample_rate(new_rate);
+        self.wait = rescale_frames(self.wait, old_rate, new_rate);
+        self.lag = rescale_frames(self.lag, old_rate, new_rate);
+        self.tail = if self.ended {
+            rescale_frames(self.tail, old_rate, new_rate)
+        } else {
+            tail_frames(new_rate)
+        };
+    }
+
     /// The rate an IMF or WLF file is replayed at, in Hz (0 for the other formats).
     #[must_use]
     pub const fn imf_rate(&self) -> u32 {
         self.imf_rate
     }
 
-    /// Whether the song plays on forever: an HSC module loops, the other formats end.
+    /// Whether the song has a loop (an HSC module, or a VGM file with a loop offset).
     #[must_use]
     pub const fn loops(&self) -> bool {
         self.song.loops()
+    }
+
+    /// How many times a looping song has wrapped back to its loop point so far.
+    #[must_use]
+    pub const fn loop_count(&self) -> u64 {
+        self.loop_count
+    }
+
+    /// The configured loop limit (`None` to loop forever).
+    #[must_use]
+    pub const fn max_loops(&self) -> Option<u64> {
+        self.max_loops
+    }
+
+    /// Caps how many times a looping song (`HSC` or looping `VGM`) wraps before ending and
+    /// playing out its 250 ms tail (`None` loops forever; `Some(0)` plays through once without
+    /// looping; `Some(n)` allows `n` wraps).
+    pub fn set_max_loops(&mut self, max_loops: Option<u64>) {
+        self.max_loops = max_loops;
+    }
+
+    /// How many active and tail output frames have been rendered since the start (or since the
+    /// last [`Player::rewind`]). Stops advancing once [`Player::is_finished`] becomes `true`.
+    #[must_use]
+    pub const fn position_frames(&self) -> u64 {
+        self.frames_played
+    }
+
+    /// Rewinds the song and resets the chip back to frame 0, preserving [`sample_rate`](Self::sample_rate),
+    /// [`max_loops`](Self::max_loops), and any channel mutes set on the chip.
+    pub fn rewind(&mut self) {
+        let mute_mask = self.chip.mute_mask();
+        let sample_rate = self.chip.sample_rate();
+        self.chip.reset();
+        self.chip.set_mute_mask(mute_mask);
+        self.song.rewind(&mut self.chip);
+        self.wait = 0;
+        self.lag = 0;
+        self.tail = tail_frames(sample_rate);
+        self.loop_count = 0;
+        self.frames_played = 0;
+        self.ended = false;
+        self.finished = false;
+        self.prime_opening_step();
+    }
+
+    /// Seeks to `target_frame` (in output frames from the start of the song).
+    ///
+    /// If `target_frame` is earlier than [`Player::position_frames`], the player rewinds to
+    /// frame 0 first and advances forward. If the song ends before `target_frame`, playback
+    /// stops cleanly at [`Player::is_finished`].
+    pub fn seek_frames(&mut self, target_frame: u64) {
+        if target_frame == 0 {
+            self.rewind();
+            return;
+        }
+        if target_frame < self.frames_played {
+            self.rewind();
+        }
+        let mut remaining = target_frame - self.frames_played;
+        while remaining > 0 && !self.finished {
+            let frames_chunk = usize::try_from(remaining).unwrap_or(usize::MAX);
+            let before = self.frames_played;
+            self.advance_chunks(frames_chunk, |chip, _, count| {
+                if let Some(chip) = chip {
+                    chip.skip_frames(count as u64);
+                }
+            });
+            let advanced = self.frames_played - before;
+            if advanced == 0 {
+                break;
+            }
+            remaining -= advanced;
+        }
     }
 
     /// Whether the song has ended and its last notes have died away (a quarter of a second
@@ -226,7 +487,10 @@ impl Player {
         &self.chip
     }
 
-    /// The chip the song plays on, to pan its channels, say.
+    /// The chip the song plays on, to pan or mute its channels.
+    ///
+    /// To change the output sample rate, call [`Player::set_sample_rate`] rather than
+    /// `chip_mut().set_sample_rate(...)` so the song's event timing stays synchronized.
     pub const fn chip_mut(&mut self) -> &mut Opal {
         &mut self.chip
     }
@@ -234,53 +498,101 @@ impl Player {
     /// Fills `out` with the song's next stereo samples, left then right in turn (a trailing
     /// odd sample is left as it is).
     pub fn fill(&mut self, out: &mut [i16]) {
-        self.fill_frames(out.len() / 2, |k, (left, right)| {
-            (out[2 * k], out[2 * k + 1]) = (left, right);
+        let frames = out.len() / 2;
+        self.advance_chunks(frames, |chip, start, count| {
+            let slice = &mut out[2 * start..2 * (start + count)];
+            if let Some(chip) = chip {
+                chip.fill(slice);
+            } else {
+                slice.fill(0);
+            }
         });
     }
 
     /// Fills `out` with the song's next stereo samples as floats from -1 to 1, left then right
     /// in turn (a trailing odd sample is left as it is).
     pub fn fill_f32(&mut self, out: &mut [f32]) {
-        self.fill_frames(out.len() / 2, |k, (left, right)| {
-            out[2 * k] = f32::from(left) / 32768.0;
-            out[2 * k + 1] = f32::from(right) / 32768.0;
+        let frames = out.len() / 2;
+        self.advance_chunks(frames, |chip, start, count| {
+            let slice = &mut out[2 * start..2 * (start + count)];
+            if let Some(chip) = chip {
+                chip.fill_f32(slice);
+            } else {
+                slice.fill(0.0);
+            }
         });
     }
 
-    /// Plays `frames` frames, handing each to `put` with its number: what opal's player does
-    /// for each buffer its device asks for.
-    fn fill_frames(&mut self, frames: usize, mut put: impl FnMut(usize, (i16, i16))) {
+    /// Fills separate `left` and `right` planar buffers with the song's next float samples
+    /// from -1 to 1 (`left.len().min(right.len())` frames; excess trailing elements in the
+    /// longer slice are left untouched).
+    pub fn fill_planar_f32(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let frames = left.len().min(right.len());
+        self.advance_chunks(frames, |chip, start, count| {
+            let l = &mut left[start..start + count];
+            let r = &mut right[start..start + count];
+            if let Some(chip) = chip {
+                chip.fill_planar_f32(l, r);
+            } else {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
+        });
+    }
+
+    /// Advances `frames` output frames in contiguous spans between song events, matching
+    /// frame-by-frame playback sample for sample.
+    fn advance_chunks(
+        &mut self,
+        frames: usize,
+        mut on_span: impl FnMut(Option<&mut Opal>, usize, usize),
+    ) {
         let mut stalled_steps = 0;
-        for k in 0..frames {
+        let mut k = 0;
+        while k < frames {
             while self.wait == 0 && !self.ended && stalled_steps < STEP_STALL_LIMIT {
                 let step = self.song.step(&mut self.chip);
-                if step.done && !self.song.loops() {
-                    self.ended = true;
-                    self.chip.flush();
+                if step.done {
+                    if self.can_loop() {
+                        self.loop_count += 1;
+                    } else {
+                        self.ended = true;
+                        self.chip.flush();
+                    }
                 }
                 let absorbed = step.frames.min(self.lag);
                 self.lag -= absorbed;
                 self.wait += step.frames - absorbed;
                 if self.wait == 0 {
                     stalled_steps += 1;
+                } else {
+                    stalled_steps = 0;
                 }
             }
 
-            let (left, right) = if self.wait > 0 {
-                self.wait -= 1;
-                self.chip.sample()
+            let remaining = frames - k;
+            if self.wait > 0 {
+                let run = remaining.min(usize::try_from(self.wait).unwrap_or(usize::MAX));
+                self.wait -= run as u64;
+                self.frames_played += run as u64;
+                on_span(Some(&mut self.chip), k, run);
+                k += run;
             } else if !self.ended {
-                self.lag += 1;
-                self.chip.sample()
+                self.lag += remaining as u64;
+                self.frames_played += remaining as u64;
+                on_span(Some(&mut self.chip), k, remaining);
+                k += remaining;
             } else if self.tail > 0 {
-                self.tail -= 1;
-                self.chip.sample()
+                let run = remaining.min(usize::try_from(self.tail).unwrap_or(usize::MAX));
+                self.tail -= run as u64;
+                self.frames_played += run as u64;
+                on_span(Some(&mut self.chip), k, run);
+                k += run;
             } else {
                 self.finished = true;
-                (0, 0)
-            };
-            put(k, (left, right));
+                on_span(None, k, remaining);
+                break;
+            }
         }
     }
 }
@@ -302,6 +614,10 @@ fn read_u32_le(data: &[u8], at: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::*;
 
     /// An IMF file: a voice keyed on, held, keyed off.
@@ -353,6 +669,7 @@ mod tests {
         // Half a second and a tenth (336 ticks at 560 Hz), the quarter second after, and the
         // frame that finds it finished.
         assert_eq!(frames, 6000 + 2500 + 1);
+        assert_eq!(player.position_frames(), 8500);
     }
 
     #[test]
@@ -363,8 +680,333 @@ mod tests {
         );
         assert!(Player::new("tune.hsc", tune(), 44_100).is_err());
         assert_eq!(
+            Player::from_slice(&tune(), 44_100).err(),
+            Some(UnknownFormat)
+        );
+        assert_eq!(
             Player::with_imf_rate("tune.wlf", tune(), 44_100, Some(280)).map(|p| p.imf_rate()),
             Ok(280)
         );
+    }
+
+    #[test]
+    fn large_buffer_never_freezes_after_many_zero_delay_writes() {
+        // 1,600 zero-delay register writes separated into 200 bursts of 8 writes + 2-tick delay.
+        // Previously `stalled_steps` accumulated across the entire `fill` call and froze after
+        // 1,024 zero-delay steps!
+        let mut song = vec![0, 0, 0, 0];
+        for step in 0..200u16 {
+            for (reg, val) in [
+                (0x20u8, 0x01u8),
+                (0x40, 0x10),
+                (0x60, 0xF0),
+                (0x80, 0x77),
+                (0x23, 0x01),
+                (0x63, 0xF0),
+                (0x83, 0x77),
+                (0xA0, (step as u8).wrapping_mul(7).wrapping_add(0x20)),
+            ] {
+                song.extend([reg, val, 0, 0]);
+            }
+            song.extend([0xB0, 0x32]);
+            song.extend(2u16.to_le_bytes());
+        }
+
+        let mut single_call = Player::new("long.imf", song.clone(), 8_000).unwrap();
+        let mut chunked = Player::new("long.imf", song, 8_000).unwrap();
+
+        let total_frames = 10_000;
+        let mut big_buf = vec![0i16; 2 * total_frames];
+        single_call.fill(&mut big_buf);
+        assert!(single_call.is_finished());
+
+        let mut chunk_buf = vec![0i16; 2 * total_frames];
+        for chunk in chunk_buf.chunks_mut(2 * 64) {
+            chunked.fill(chunk);
+        }
+        assert!(chunked.is_finished());
+        assert_eq!(big_buf, chunk_buf);
+    }
+
+    #[test]
+    fn sample_rate_clamping_and_set_sample_rate_stay_in_sync() {
+        let mut player = Player::new("tune.imf", tune(), u32::MAX).unwrap();
+        assert_eq!(player.sample_rate(), player.chip().sample_rate());
+        assert_eq!(
+            player.sample_rate(),
+            i32::MAX as u32 - crate::OPL3_SAMPLE_RATE
+        );
+
+        player.set_sample_rate(22_050);
+        assert_eq!(player.sample_rate(), 22_050);
+        assert_eq!(player.chip().sample_rate(), 22_050);
+
+        let dbg = format!("{player:?}");
+        assert!(dbg.contains("Imf"));
+        assert!(dbg.contains("22050"));
+    }
+
+    #[test]
+    fn dro_v2_and_version_matching_work() {
+        // Reject bogus DRO versions such as v0.2 or v2.2.
+        let mut bad = b"DBRAWOPL".to_vec();
+        bad.extend(0u16.to_le_bytes());
+        bad.extend(2u16.to_le_bytes());
+        bad.resize(28, 0);
+        assert!(Player::from_slice(&bad, 44_100).is_err());
+
+        // Construct a valid DRO v2.0 capture with codemap, bank 1 OPL3 enable, note on,
+        // short delay, and long delay.
+        let codemap = [0x05u8, 0x20, 0x60, 0x23, 0x63, 0xA0, 0xB0, 0xC0];
+        let pairs: &[[u8; 2]] = &[
+            [0x80, 0x01], // bank 1 codemap[0] = 0x105 -> OPL3 mode on
+            [0x01, 0x01], // 0x20 = 0x01
+            [0x02, 0xF0], // 0x60 = 0xF0
+            [0x03, 0x01], // 0x23 = 0x01
+            [0x04, 0xF0], // 0x63 = 0xF0
+            [0x07, 0x30], // 0xC0 = both speakers
+            [0x05, 0x44], // 0xA0 = 0x44
+            [0x06, 0x32], // 0xB0 = key on
+            [0xFE, 9],    // short delay: (9 + 1) = 10 ms
+            [0xFF, 0],    // long delay: (0 + 1) << 8 = 256 ms
+            [0x06, 0x12], // key off
+        ];
+        let mut data = b"DBRAWOPL".to_vec();
+        data.extend(2u16.to_le_bytes()); // major = 2
+        data.extend(0u16.to_le_bytes()); // minor = 0
+        data.extend((pairs.len() as u32).to_le_bytes());
+        data.extend(266u32.to_le_bytes());
+        data.push(2); // hardware = OPL3
+        data.push(0); // interleaved
+        data.push(0); // uncompressed
+        data.push(0xFE); // short delay code
+        data.push(0xFF); // long delay code
+        data.push(codemap.len() as u8);
+        data.extend_from_slice(&codemap);
+        for pair in pairs {
+            data.extend_from_slice(pair);
+        }
+
+        let mut player = Player::from_slice(&data, 10_000).unwrap();
+        assert_eq!(player.format(), Format::Dro);
+        assert!(player.chip().is_opl3_mode());
+        let mut samples = vec![0i16; 2 * 6000];
+        player.fill(&mut samples);
+        assert!(player.is_finished());
+        assert!(samples.iter().any(|&s| s != 0));
+        // 266 ms song (2,660 frames at 10 kHz) + 250 ms tail (2,500 frames) = 5,160 frames.
+        assert_eq!(player.position_frames(), 5160);
+    }
+
+    #[test]
+    fn cmf_plays_melody_and_rhythm() {
+        let mut data = vec![0u8; 40];
+        data[..4].copy_from_slice(b"CTMF");
+        data[4] = 1; // minor 1
+        data[5] = 1; // major 1
+        let inst_offset = 40u16;
+        let music_offset = 56u16;
+        data[6..8].copy_from_slice(&inst_offset.to_le_bytes());
+        data[8..10].copy_from_slice(&music_offset.to_le_bytes());
+        data[10..12].copy_from_slice(&48u16.to_le_bytes()); // ticks per quarter
+        data[12..14].copy_from_slice(&100u16.to_le_bytes()); // 100 ticks/s
+        data[36..38].copy_from_slice(&1u16.to_le_bytes()); // 1 instrument
+        data[38..40].copy_from_slice(&120u16.to_le_bytes());
+
+        // 16-byte SBI instrument (loud electric piano).
+        data.extend_from_slice(&[
+            0x01, 0x01, 0x10, 0x00, 0xF2, 0xF2, 0x74, 0x75, 0x00, 0x00, 0x06, 0, 0, 0, 0, 0,
+        ]);
+
+        // MIDI stream: select patch 0, note on A4 (69), pitch bend, rhythm mode on + snare, end.
+        data.extend_from_slice(&[
+            0x00, 0xC0, 0x00, // delta 0: program 0 on ch 0
+            0x00, 0x90, 69, 127, // delta 0: note on A4
+            0x0A, 0xE0, 0x00, 0x50, // delta 10 (100 ms): pitch bend up
+            0x0A, 0xB0, 0x67, 0x01, // delta 10: enable rhythm mode
+            0x00, 0x9C, 60, 127, // delta 0: snare drum on MIDI ch 12 (0-based)
+            0x0A, 0x80, 69, 0, // delta 10: note off A4
+            0x00, 0xFF, 0x2F, 0x00, // delta 0: end of track
+        ]);
+
+        let mut player = Player::from_slice(&data, 10_000).unwrap();
+        assert_eq!(player.format(), Format::Cmf);
+        let mut buf = vec![0i16; 2 * 6000];
+        player.fill(&mut buf);
+        assert!(player.is_finished());
+        assert!(buf.iter().any(|&s| s.abs() > 500));
+        assert_eq!(player.position_frames(), 3000 + 2500);
+    }
+
+    fn sample_vgm(looping: bool) -> Vec<u8> {
+        let mut vgm = vec![0u8; 0x80];
+        vgm[..4].copy_from_slice(b"Vgm ");
+        vgm[0x08..0x0C].copy_from_slice(&0x0000_0151u32.to_le_bytes()); // v1.51
+        vgm[0x34..0x38].copy_from_slice(&(0x80u32 - 0x34).to_le_bytes()); // data at 0x80
+        vgm[0x5C..0x60].copy_from_slice(&14_318_180u32.to_le_bytes()); // YMF262 clock
+        let loop_pos = vgm.len();
+        if looping {
+            vgm[0x1C..0x20].copy_from_slice(&((loop_pos - 0x1C) as u32).to_le_bytes());
+        }
+        vgm.extend_from_slice(&[
+            0x5F, 0x05, 0x01, // bank 1 reg 0x05 = 1 (OPL3 mode)
+            0x5E, 0x20, 0x01, // port 0 reg 0x20 = 0x01
+            0x5E, 0x60, 0xF0, // port 0 reg 0x60 = 0xF0
+            0x5E, 0x23, 0x01, // port 0 reg 0x23 = 0x01
+            0x5E, 0x63, 0xF0, // port 0 reg 0x63 = 0xF0
+            0x5E, 0xC0, 0x30, // both speakers
+            0x5E, 0xA0, 0x44, // 440 Hz
+            0x5E, 0xB0, 0x32, // key on
+            0x62, // wait 735 samples (1/60 s)
+            0x63, // wait 882 samples (1/50 s)
+            0x7F, // wait 16 samples
+            0x61, 0x10, 0x01, // wait 272 samples
+            0x66, // end / loop
+        ]);
+        let eof_rel = (vgm.len() - 4) as u32;
+        vgm[0x04..0x08].copy_from_slice(&eof_rel.to_le_bytes());
+        vgm
+    }
+
+    #[test]
+    fn vgm_plays_and_respects_loop_offset_and_max_loops() {
+        let data = sample_vgm(true);
+        let mut player = Player::from_slice(&data, 44_100).unwrap();
+        assert_eq!(player.format(), Format::Vgm);
+        assert!(player.loops());
+        player.set_max_loops(Some(2));
+
+        let mut buf = vec![0i16; 2 * 20_000];
+        player.fill(&mut buf);
+        assert!(player.is_finished());
+        assert_eq!(player.loop_count(), 2);
+        assert!(buf.iter().any(|&s| s != 0));
+    }
+
+    #[cfg(feature = "vgz")]
+    #[test]
+    fn vgz_decompresses_and_plays_identically_to_vgm() {
+        use miniz_nrp::{Format as MzFormat, Level, Options, Strategy, compress_with};
+
+        let raw = sample_vgm(false);
+        let gz = compress_with(
+            &raw,
+            &Options::from_level(Level::DEFAULT, MzFormat::Gzip, Strategy::Default),
+        );
+
+        let mut from_vgm = Player::from_slice(&raw, 22_050).unwrap();
+        let mut from_vgz = Player::from_slice(&gz, 22_050).unwrap();
+        assert_eq!(from_vgz.format(), Format::Vgm);
+
+        let (mut a, mut b) = (vec![0i16; 2 * 8000], vec![0i16; 2 * 8000]);
+        from_vgm.fill(&mut a);
+        from_vgz.fill(&mut b);
+        assert_eq!(a, b);
+        assert!(from_vgz.is_finished());
+    }
+
+    #[test]
+    fn hsc_max_loops_terminates_cleanly() {
+        // Minimal 1-pattern HSC module that jumps immediately back to order 0 on pattern break.
+        let mut hsc_data = vec![0u8; 128 * 12 + 51 + 64 * 9 * 2];
+        hsc_data[4] = 0xF0; // patch 0 carrier fast attack
+        hsc_data[5] = 0xF0; // patch 0 modulator fast attack
+        hsc_data[128 * 12] = 0x00; // order 0 -> pattern 0
+        hsc_data[128 * 12 + 1] = 0xFF; // order 1 -> end/loop marker
+        let first_cell = 128 * 12 + 51;
+        hsc_data[first_cell] = 25; // note on ch 0
+        hsc_data[first_cell + 1] = 0x01; // pattern break after row 0
+
+        let mut player = Player::new("mini.hsc", hsc_data, 8_000).unwrap();
+        assert!(player.loops());
+        player.set_max_loops(Some(1));
+        let mut buf = vec![0i16; 2 * 8_000];
+        player.fill(&mut buf);
+        assert!(player.is_finished());
+        assert_eq!(player.loop_count(), 1);
+    }
+
+    #[test]
+    fn rewind_and_seek_frames_are_sample_exact() {
+        let mut reference = Player::new("tune.imf", tune(), 22_050).unwrap();
+        let mut full = vec![0i16; 2 * 20_000];
+        reference.fill(&mut full);
+        let total = reference.position_frames() as usize;
+
+        // Rewind reproduces frame 0..total bit-for-bit.
+        reference.rewind();
+        assert_eq!(reference.position_frames(), 0);
+        assert!(!reference.is_finished());
+        let mut replayed = vec![0i16; 2 * 20_000];
+        reference.fill(&mut replayed);
+        assert_eq!(full, replayed);
+
+        // Forward and backward seek_frames match exact slices of `full`.
+        let mut seeker = Player::new("tune.imf", tune(), 22_050).unwrap();
+        seeker.seek_frames(4_321);
+        assert_eq!(seeker.position_frames(), 4_321);
+        let mut slice_a = [0i16; 2 * 500];
+        seeker.fill(&mut slice_a);
+        assert_eq!(&slice_a[..], &full[2 * 4_321..2 * (4_321 + 500)]);
+
+        // Seek backwards to 1_234.
+        seeker.seek_frames(1_234);
+        assert_eq!(seeker.position_frames(), 1_234);
+        let mut slice_b = [0i16; 2 * 500];
+        seeker.fill(&mut slice_b);
+        assert_eq!(&slice_b[..], &full[2 * 1_234..2 * (1_234 + 500)]);
+
+        // Seeking past the end of a non-looping song finishes cleanly without hanging.
+        seeker.seek_frames(u64::MAX);
+        assert!(seeker.is_finished());
+        assert_eq!(seeker.position_frames(), total as u64);
+
+        // Planar f32 output matches interleaved f32 output on Player too.
+        seeker.rewind();
+        let mut inter = [0f32; 2 * 128];
+        let (mut left, mut right) = ([0f32; 128], [0f32; 128]);
+        let mut copy = seeker.clone();
+        seeker.fill_f32(&mut inter);
+        copy.fill_planar_f32(&mut left, &mut right);
+        for i in 0..128 {
+            assert_eq!(left[i].to_bits(), inter[2 * i].to_bits());
+            assert_eq!(right[i].to_bits(), inter[2 * i + 1].to_bits());
+        }
+    }
+
+    #[test]
+    fn truncated_and_malformed_new_formats_never_panic() {
+        // Truncated CMF with out-of-range instrument count, SysEx, meta events, and cut VLQ.
+        let mut cmf = vec![0u8; 40];
+        cmf[..4].copy_from_slice(b"CTMF");
+        cmf[4] = 1;
+        cmf[5] = 1;
+        cmf[6..8].copy_from_slice(&40u16.to_le_bytes());
+        cmf[8..10].copy_from_slice(&40u16.to_le_bytes());
+        cmf[12..14].copy_from_slice(&0u16.to_le_bytes()); // 0 tick rate -> fallback
+        cmf[36..38].copy_from_slice(&999u16.to_le_bytes());
+        cmf.extend_from_slice(&[0x00, 0xF0, 0x05, 1, 2, 0x80, 0x80, 0x80, 0x80]);
+        let mut p = Player::from_slice(&cmf, 8_000).unwrap();
+        let mut buf = [0i16; 2 * 512];
+        while !p.is_finished() {
+            p.fill(&mut buf);
+        }
+
+        // VGM with data block 0x67 larger than file and multi-chip opcodes.
+        let mut vgm = vec![0u8; 0x40];
+        vgm[..4].copy_from_slice(b"Vgm ");
+        vgm[0x08..0x0C].copy_from_slice(&0x0000_0101u32.to_le_bytes());
+        vgm.extend_from_slice(&[
+            0x50, 0x10, // PSG 1-byte
+            0x52, 0x28, 0x00, // YM2612 2-byte
+            0xC0, 1, 2, 3, // Sega PCM 3-byte
+            0xE0, 1, 2, 3, 4, // PCM seek 4-byte
+            0x5A, 0x20, 0x01, // YM3812 write
+            0x67, 0x66, 0x00, 0xFF, 0xFF, 0xFF, 0x7F, // oversized data block -> clamped
+        ]);
+        let mut vp = Player::from_slice(&vgm, 8_000).unwrap();
+        while !vp.is_finished() {
+            vp.fill(&mut buf);
+        }
     }
 }

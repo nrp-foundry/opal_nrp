@@ -1,17 +1,28 @@
-//! DOSBox's raw OPL captures, version 1 (opal's `format_dro.c`).
+//! DOSBox's raw OPL captures, version 0.1 / 1.0 (opal's `format_dro.c`) and version 2.0.
 //!
-//! DOSBox writes registers 00h-04h and 104h without the format's escape, and opens each
-//! capture with a dump of the registers; both are detected, as opal detects them.
+//! In version 0.1 captures, DOSBox writes registers 00h-04h and 104h without the format's
+//! escape, and opens each capture with a dump of the registers; both are detected, as opal
+//! detects them. Version 2.0 captures map register indices through a header codemap table,
+//! switch banks with bit 7 of the code byte, and use header-configured short and long delay
+//! opcodes.
+
+use alloc::vec::Vec;
 
 use super::{Step, read_u16_le, read_u32_le};
 use crate::Opal;
 
-const HEADER_LEN: usize = 24;
-/// The early header, with a one-byte hardware type and no padding.
-const HEADER_LEN_EARLY: usize = 21;
+const HEADER_LEN_V1: usize = 24;
+/// The early v0.1 header, with a one-byte hardware type and no padding.
+const HEADER_LEN_V1_EARLY: usize = 21;
+const HEADER_LEN_V2: usize = 26;
 const HARDWARE_OFFSET: usize = 20;
-const HARDWARE_OPL3: u8 = 1;
-const HARDWARE_DUAL_OPL2: u8 = 2;
+
+const V1_HARDWARE_OPL3: u8 = 1;
+const V1_HARDWARE_DUAL_OPL2: u8 = 2;
+
+const V2_HARDWARE_DUAL_OPL2: u8 = 1;
+const V2_HARDWARE_OPL3: u8 = 2;
+const MAX_CODEMAP_LEN: usize = 128;
 
 /// What the next command of a capture is.
 #[derive(Clone, Copy)]
@@ -27,9 +38,9 @@ enum Event {
     },
 }
 
-/// Where a reading of a capture is.
+/// Where a reading of a version 0.1 capture is.
 #[derive(Clone, Copy)]
-struct Cursor {
+struct CursorV1 {
     at: usize,
     bank: u16,
     /// The last register of the opening dump, once there is one.
@@ -39,9 +50,9 @@ struct Cursor {
     two_arrays: bool,
 }
 
-impl Cursor {
-    const fn start(two_arrays: bool) -> Cursor {
-        Cursor {
+impl CursorV1 {
+    const fn start(two_arrays: bool) -> CursorV1 {
+        CursorV1 {
             at: 0,
             bank: 0,
             last_dump_register: None,
@@ -155,7 +166,72 @@ impl Cursor {
     }
 }
 
-/// A DRO capture.
+/// Where a reading of a version 2.0 capture is.
+#[derive(Clone, Copy)]
+struct CursorV2 {
+    at: usize,
+    short_delay_code: u8,
+    long_delay_code: u8,
+    codemap_len: u8,
+    codemap: [u8; MAX_CODEMAP_LEN],
+}
+
+impl CursorV2 {
+    fn next(&mut self, data: &[u8]) -> Event {
+        if self.at + 1 >= data.len() {
+            self.at = data.len();
+            return Event::End;
+        }
+        let code = data[self.at];
+        let value = data[self.at + 1];
+        self.at += 2;
+        if code == self.short_delay_code {
+            Event::Delay(u32::from(value) + 1)
+        } else if code == self.long_delay_code {
+            Event::Delay((u32::from(value) + 1) << 8)
+        } else {
+            let bank = if code & 0x80 != 0 { 0x100 } else { 0 };
+            let idx = usize::from(code & 0x7F);
+            if idx < usize::from(self.codemap_len) {
+                Event::Write {
+                    bank,
+                    register: self.codemap[idx],
+                    value,
+                }
+            } else {
+                Event::None
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Cursor {
+    V1 {
+        initial: CursorV1,
+        current: CursorV1,
+    },
+    V2(CursorV2),
+}
+
+impl Cursor {
+    fn reset(&mut self) {
+        match self {
+            Cursor::V1 { initial, current } => *current = *initial,
+            Cursor::V2(cursor) => cursor.at = 0,
+        }
+    }
+
+    fn next(&mut self, data: &[u8]) -> Event {
+        match self {
+            Cursor::V1 { current, .. } => current.next(data),
+            Cursor::V2(cursor) => cursor.next(data),
+        }
+    }
+}
+
+/// A DRO capture (version 0.1 or version 2.0).
+#[derive(Clone)]
 pub(super) struct Dro {
     data: Vec<u8>,
     cursor: Cursor,
@@ -168,46 +244,120 @@ pub(super) struct Dro {
 }
 
 impl Dro {
-    /// Whether `data` is a version 1 capture.
+    /// Whether `data` is a version 0.1 (`0.1`) or version 2.0 (`2.0`) capture.
     pub(super) fn matches(data: &[u8]) -> bool {
-        data.len() >= HEADER_LEN_EARLY && data.starts_with(b"DBRAWOPL") && read_u16_le(data, 8) == 0
+        if data.len() < HEADER_LEN_V1_EARLY || !data.starts_with(b"DBRAWOPL") {
+            return false;
+        }
+        let major = read_u16_le(data, 8);
+        let minor = read_u16_le(data, 10);
+        match (major, minor) {
+            (0, 1) => true,
+            (2, 0) => {
+                data.len() >= HEADER_LEN_V2
+                    && data[21] == 0
+                    && data[22] == 0
+                    && usize::from(data[25]) <= MAX_CODEMAP_LEN
+                    && data.len() >= HEADER_LEN_V2 + usize::from(data[25])
+            }
+            _ => false,
+        }
     }
 
     /// A capture of `data`, which [`Dro::matches`]; turns on the chip's OPL3 mode where the
     /// capture needs it.
     pub(super) fn new(mut data: Vec<u8>, sample_rate: u32, chip: &mut Opal) -> Dro {
-        let size = data.len();
-        let length = read_u32_le(data.as_slice(), 16) as usize;
-        let header_len = if length > 0 && length == size - HEADER_LEN_EARLY {
-            HEADER_LEN_EARLY
-        } else if length > 0 && size >= HEADER_LEN && length == size - HEADER_LEN {
-            HEADER_LEN
-        } else if size < HEADER_LEN || read_u32_le(data.as_slice(), 20) & 0xFFFF_FF00 != 0 {
-            HEADER_LEN_EARLY
+        let major = read_u16_le(&data, 8);
+        let dro = if major == 2 {
+            Dro::new_v2(data, sample_rate)
         } else {
-            HEADER_LEN
-        };
-        let mut data_len = size - header_len;
-        if length > 0 && length <= data_len {
-            data_len = length;
-        }
+            let size = data.len();
+            let length = read_u32_le(data.as_slice(), 16) as usize;
+            let header_len = if length > 0 && length == size - HEADER_LEN_V1_EARLY {
+                HEADER_LEN_V1_EARLY
+            } else if length > 0 && size >= HEADER_LEN_V1 && length == size - HEADER_LEN_V1 {
+                HEADER_LEN_V1
+            } else if size < HEADER_LEN_V1 || read_u32_le(data.as_slice(), 20) & 0xFFFF_FF00 != 0 {
+                HEADER_LEN_V1_EARLY
+            } else {
+                HEADER_LEN_V1
+            };
+            let mut data_len = size - header_len;
+            if length > 0 && length <= data_len {
+                data_len = length;
+            }
 
+            let hardware = data[HARDWARE_OFFSET];
+            let start =
+                CursorV1::start(hardware == V1_HARDWARE_OPL3 || hardware == V1_HARDWARE_DUAL_OPL2);
+            data.truncate(header_len + data_len);
+            data.drain(..header_len);
+            Dro {
+                data,
+                cursor: Cursor::V1 {
+                    initial: start,
+                    current: start,
+                },
+                sample_rate,
+                frac: 0,
+                stereo_c0: hardware != V1_HARDWARE_OPL3,
+                dual_opl2: hardware == V1_HARDWARE_DUAL_OPL2,
+            }
+        };
+        dro.init_chip(chip);
+        dro
+    }
+
+    fn new_v2(mut data: Vec<u8>, sample_rate: u32) -> Dro {
+        let length_pairs = read_u32_le(&data, 12) as usize;
         let hardware = data[HARDWARE_OFFSET];
-        let cursor = Cursor::start(hardware == HARDWARE_OPL3 || hardware == HARDWARE_DUAL_OPL2);
-        data.truncate(header_len + data_len);
-        data.drain(..header_len);
-        let dro = Dro {
+        let short_delay_code = data[23];
+        let long_delay_code = data[24];
+        let codemap_len = data[25];
+        let mut codemap = [0u8; MAX_CODEMAP_LEN];
+        let map_end = HEADER_LEN_V2 + usize::from(codemap_len);
+        codemap[..usize::from(codemap_len)].copy_from_slice(&data[HEADER_LEN_V2..map_end]);
+
+        let available = data.len() - map_end;
+        let pair_bytes = length_pairs.saturating_mul(2);
+        let data_len = if pair_bytes > 0 && pair_bytes <= available {
+            pair_bytes
+        } else {
+            available
+        };
+        data.truncate(map_end + data_len);
+        data.drain(..map_end);
+
+        Dro {
             data,
-            cursor,
+            cursor: Cursor::V2(CursorV2 {
+                at: 0,
+                short_delay_code,
+                long_delay_code,
+                codemap_len,
+                codemap,
+            }),
             sample_rate,
             frac: 0,
-            stereo_c0: hardware != HARDWARE_OPL3,
-            dual_opl2: hardware == HARDWARE_DUAL_OPL2,
-        };
-        if dro.dual_opl2 || dro.snapshot_enables_opl3() {
+            stereo_c0: hardware != V2_HARDWARE_OPL3,
+            dual_opl2: hardware == V2_HARDWARE_DUAL_OPL2,
+        }
+    }
+
+    fn init_chip(&self, chip: &mut Opal) {
+        if self.dual_opl2 || self.snapshot_enables_opl3() {
             chip.write(0x105, 0x01);
         }
-        dro
+    }
+
+    pub(super) fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate = sample_rate;
+    }
+
+    pub(super) fn rewind(&mut self, chip: &mut Opal) {
+        self.cursor.reset();
+        self.frac = 0;
+        self.init_chip(chip);
     }
 
     /// Whether the capture's opening state turns on OPL3 mode (bit 0 of register 105h).

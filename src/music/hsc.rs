@@ -1,11 +1,13 @@
 //! HSC-Tracker modules, played as HSC-Tracker's HSCOBJ 1.4 and HSCPLAY play them, not as
-//! `AdPlug` does (opal's `format_hsc.c`).
+//! AdPlug does (opal's `format_hsc.c`).
 //!
 //! A module is 128 instruments of 12 bytes, an order list of 51 bytes and up to 50 patterns
 //! of 64 rows of 9 channels. It loops at an order jump or its end marker.
 
+use alloc::vec::Vec;
+
 use super::Step;
-use crate::{OPL3_SAMPLE_RATE, Opal};
+use crate::{Opal, clamp_sample_rate};
 
 const CHANNELS: usize = 9;
 const PATCHES: usize = 128;
@@ -111,7 +113,16 @@ struct Voice {
     freq_pending: bool,
 }
 
+impl Voice {
+    const IDLE: Voice = Voice {
+        patch: NO_PATCH,
+        freq_word: 0,
+        freq_pending: false,
+    };
+}
+
 /// An HSC module.
+#[derive(Clone)]
 pub(super) struct Hsc {
     data: Vec<u8>,
     sample_rate: u32,
@@ -147,18 +158,10 @@ impl Hsc {
         }
         let mut hsc = Hsc {
             data,
-            sample_rate: if sample_rate == 0 {
-                OPL3_SAMPLE_RATE
-            } else {
-                sample_rate
-            },
+            sample_rate: clamp_sample_rate(sample_rate),
             frac: 0,
             patches,
-            voices: [Voice {
-                patch: NO_PATCH,
-                freq_word: 0,
-                freq_pending: false,
-            }; CHANNELS],
+            voices: [Voice::IDLE; CHANNELS],
             row: 0,
             order_position: 0,
             break_pending: false,
@@ -166,14 +169,34 @@ impl Hsc {
             ticks_per_row: START_TICKS,
             ticks_remaining: 1,
         };
+        hsc.init_chip(chip);
+        hsc
+    }
+
+    fn init_chip(&mut self, chip: &mut Opal) {
         chip.write_buffered(0x01, 0x20);
         chip.write_buffered(0x08, 0x40);
         chip.write_buffered(0xBD, 0x00);
         for ch in 0..CHANNELS {
-            hsc.select_patch(chip, ch, ch as u8);
+            self.select_patch(chip, ch, ch as u8);
         }
         chip.flush();
-        hsc
+    }
+
+    pub(super) fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate = sample_rate;
+    }
+
+    pub(super) fn rewind(&mut self, chip: &mut Opal) {
+        self.frac = 0;
+        self.voices = [Voice::IDLE; CHANNELS];
+        self.row = 0;
+        self.order_position = 0;
+        self.break_pending = false;
+        self.wrapped = false;
+        self.ticks_per_row = START_TICKS;
+        self.ticks_remaining = 1;
+        self.init_chip(chip);
     }
 
     pub(super) fn step(&mut self, chip: &mut Opal) -> Step {

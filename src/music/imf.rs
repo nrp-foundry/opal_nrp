@@ -1,12 +1,17 @@
 //! id Software's IMF and WLF music: a stream of register writes, each with a delay in ticks of
 //! the game's own rate (opal's `format_imf.c`).
 
+use alloc::vec::Vec;
+
 use super::{Step, has_extension, read_u16_le};
 use crate::Opal;
 
 /// An IMF song.
+#[derive(Clone)]
 pub(super) struct Imf {
-    stream: Vec<u8>,
+    data: Vec<u8>,
+    start: usize,
+    end: usize,
     at: usize,
     sample_rate: u32,
     rate: u32,
@@ -30,25 +35,37 @@ impl Imf {
         }
     }
 
-    pub(super) fn new(data: &[u8], sample_rate: u32, rate: u32) -> Imf {
+    pub(super) fn new(data: Vec<u8>, sample_rate: u32, rate: u32) -> Imf {
         // A nonzero first word is a type-1 file's length.
-        let length = usize::from(read_u16_le(data, 0));
-        let stream = if length == 0 {
-            data
+        let length = usize::from(read_u16_le(&data, 0));
+        let (start, end) = if length == 0 {
+            (0, data.len())
         } else {
-            &data[2..(2 + length).min(data.len())]
+            (2, (2 + length).min(data.len()))
         };
         Imf {
-            stream: stream.to_vec(),
-            at: 0,
+            data,
+            start,
+            end,
+            at: start,
             sample_rate,
             rate,
             frac: 0,
         }
     }
 
+    pub(super) fn set_sample_rate(&mut self, sample_rate: u32) {
+        self.sample_rate = sample_rate;
+    }
+
+    pub(super) fn rewind(&mut self) {
+        self.at = self.start;
+        self.frac = 0;
+    }
+
     pub(super) fn step(&mut self, chip: &mut Opal) -> Step {
-        let Some(&[register, value, delay_low, delay_high]) = self.stream.get(self.at..self.at + 4)
+        let Some(&[register, value, delay_low, delay_high]) =
+            self.data.get(self.at..self.end).and_then(|s| s.get(..4))
         else {
             return Step::END;
         };
