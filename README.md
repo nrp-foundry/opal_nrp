@@ -35,7 +35,7 @@ as a game of the time did, and take stereo samples at your game's own rate.
 
 ```toml
 [dependencies]
-opal_nrp = "0.1"
+opal_nrp = "0.2"
 ```
 
 ## Quick start

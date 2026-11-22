@@ -1,7 +1,7 @@
 [package]
 name = "opal_nrp"
 description = "A YMF262 (OPL3) FM synthesis emulator in pure, safe, no_std Rust: a native port of opal, sample for sample, with players for DRO, IMF, HSC, CMF and VGM music."
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
