@@ -2,5 +2,5 @@
 # backticks; ".." keeps clippy's own list.
 doc-valid-idents = [
     "GitHub", "YMF262", "YM3812", "YM3526", "YM2612", "AdLib", "AdPlug", "DOSBox", "HSCOBJ",
-    "HSCPLAY", "SoundBlaster", "SBFMDRV", "VGMPlay", "..",
+    "HSCPLAY", "SoundBlaster", "SBFMDRV", "VGMPlay", "REALiTY", "..",
 ]

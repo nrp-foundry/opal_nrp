@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0
+
+- **Reality AdLib Tracker modules.** Added playback of RAD v1.0 and v2.1 modules, with the
+  `rad_synth` example.
+
+- **`#![no_std]` targets checked in CI, and fuzzing.** CI now builds with default features
+  off for `thumbv7em-none-eabihf` and `wasm32-unknown-unknown`. Added `cargo fuzz` targets
+  (`fuzz/`) and a `fuzz_smoke` test, and docs.rs now builds with every feature.
+
+- The repository moved to <https://github.com/nrp-foundry/opal_nrp>.
+
 ## 0.2.0
 
 - **New music formats, seeking and chip inspection.** `music::Player` now plays DOSBox DRO

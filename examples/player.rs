@@ -1,5 +1,5 @@
-//! Plays a DRO, IMF, WLF, HSC, CMF or VGM (or `.vgz`, with `--features vgz`) file into a
-//! `.wav` file, as opal's example player plays one to the speakers.
+//! Plays a DRO, IMF, WLF, HSC, CMF, RAD or VGM (or `.vgz`, with `--features vgz`) file into
+//! a `.wav` file, as opal's example player plays one to the speakers.
 //!
 //!   player [--rate <hz>] [--seconds <n>] <song> [<out.wav>]
 //!
@@ -22,6 +22,7 @@ const MAX_SECONDS: u32 = (MAX_WAV_FRAMES / SAMPLE_RATE as u64) as u32;
 
 fn usage() {
     eprintln!("usage: player [--rate <hz>] [--seconds <n>] <song> [<out.wav>]");
+    eprintln!("formats: .dro, .imf, .wlf, .hsc, .cmf, .rad, .vgm (and .vgz with --features vgz)");
 }
 
 /// A `.wav` file of interleaved 16-bit stereo `samples`, or `None` if `samples` exceeds the

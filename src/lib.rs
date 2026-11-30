@@ -25,9 +25,10 @@
 //! The chip runs at its native 49,716 Hz and is resampled to the rate asked for. Its output
 //! matches opal's sample for sample, and through opal that of
 //! [Nuked-OPL3](https://github.com/nukeykt/Nuked-OPL3). See the [`music`] module to play
-//! the DRO, IMF, HSC, CMF and VGM files that games and trackers of the time left behind.
+//! the DRO, IMF, HSC, CMF, VGM and RAD files that games and trackers of the time left behind.
 
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
