@@ -153,21 +153,31 @@ own:
 | IMF | id Software's music (Wolfenstein 3-D, Commander Keen; `.imf`, `.wlf`) | its name | at its end |
 | HSC | HSC-Tracker modules | its name | loops (or stops at `set_max_loops`) |
 | CMF | Creative Labs' SoundBlaster music (`.cmf`) | its `"CTMF"` signature | at its end |
+| RAD | Reality AdLib Tracker modules (versions 1.0 and 2.1, `.rad`) | its `"RAD by REALiTY!!"` signature | loops (or stops at `set_max_loops`) |
 | VGM | Video Game Music logs (`.vgm`, or `.vgz` with the `vgz` feature) | its `"Vgm "` signature | at its end, or loops when its header sets a loop offset |
 
 ```rust
-use opal_nrp::music::Player;
+use opal_nrp::music::{Format, Player};
 
 let module: Vec<u8> = std::fs::read("song.hsc").unwrap_or_default();
 if let Ok(mut player) = Player::new("song.hsc", module, 44_100) {
     let mut buffer = [0i16; 2 * 1024];
     player.fill(&mut buffer); // in the audio callback
 }
+
+// Signature-identified formats (DRO, CMF, RAD, VGM/VGZ) also load directly from a slice:
+let mut rad = b"RAD by REALiTY!!\x21\x03\x00".to_vec(); // RAD v2.1, 50 Hz, speed 3, empty desc
+rad.extend_from_slice(&[0, 1, 0x00, 0xFF]); // 0 instruments, 1 order (pattern 0), end patterns
+let mut rad_player = Player::from_slice(&rad, 48_000).unwrap();
+assert_eq!(rad_player.format(), Format::Rad);
+rad_player.set_max_loops(Some(0));
 ```
 
 IMF files hold no replay rate: `.imf` plays at 560 Hz and `.wlf` at 700 Hz, and
 `Player::with_imf_rate` takes another (some games use 280 Hz). `Player::chip_mut` reaches
-the chip, to pan its channels. `examples/player.rs` plays a file into a `.wav` file:
+the chip, to pan or mute its channels, while `Player::chip` inspects live channel and
+operator state (see `examples/rad_synth.rs`). `examples/player.rs` renders any supported
+format into a `.wav` file:
 
 ```sh
 cargo run --release --example player -- song.dro
@@ -204,7 +214,7 @@ cargo run --release --example player -- song.dro
   serialization (`to_bytes` / `from_bytes`).
 
 - **The players' readers are a module.** opal keeps them in its example player, which plays
-  through miniaudio; here they are `music::Player` (adding DRO v2.0, CMF, VGM/VGZ,
-  `from_slice`, `rewind`, `seek_frames`, and `set_max_loops`), and the example writes a
-  `.wav` file. A `Player` given a rate of 0 plays at the chip's own rate in every format,
-  where opal's DRO and IMF readers would count no time.
+  through miniaudio; here they are `music::Player` (adding DRO v2.0, CMF, RAD v1.0/v2.1,
+  VGM/VGZ, `from_slice`, `rewind`, `seek_frames`, and `set_max_loops`), and the example
+  writes a `.wav` file. A `Player` given a rate of 0 plays at the chip's own rate in every
+  format, where opal's DRO and IMF readers would count no time.

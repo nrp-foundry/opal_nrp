@@ -1,6 +1,7 @@
 //! Playing the music files of the time: DOSBox's DRO captures (versions 0.1 and 2.0),
-//! HSC-Tracker modules, id Software's IMF and WLF files, Creative Labs' CMF files, and VGM
-//! logs (plus `.vgz` with the `vgz` Cargo feature).
+//! HSC-Tracker modules, id Software's IMF and WLF files, Creative Labs' CMF files, Reality
+//! AdLib Tracker (`.rad`, v1.0 and v2.1) modules, and VGM logs (plus `.vgz` with the `vgz`
+//! Cargo feature).
 //!
 //! A [`Player`] owns a chip and a song, and fills a game's audio buffers as opal's example
 //! player fills its device's.
@@ -23,6 +24,7 @@ mod cmf;
 mod dro;
 mod hsc;
 mod imf;
+mod rad;
 mod vgm;
 
 use alloc::boxed::Box;
@@ -56,6 +58,9 @@ pub enum Format {
     /// Video Game Music log (a `.vgm` file, or gzip-compressed `.vgz` when the `vgz` feature
     /// is enabled), told by its `"Vgm "` signature. Loops when its header sets a loop offset.
     Vgm,
+    /// Reality AdLib Tracker module, version 1.0 or 2.1 (a `.rad` file), told by its
+    /// `"RAD by REALiTY!!"` signature. Loops unless capped by [`Player::set_max_loops`].
+    Rad,
 }
 
 impl Format {
@@ -68,6 +73,7 @@ impl Format {
             Format::Imf => "IMF",
             Format::Cmf => "CMF",
             Format::Vgm => "VGM",
+            Format::Rad => "RAD",
         }
     }
 }
@@ -78,7 +84,7 @@ pub struct UnknownFormat;
 
 impl fmt::Display for UnknownFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("not a recognized format (DRO, HSC, IMF, CMF, VGM)")
+        f.write_str("not a recognized format (DRO, HSC, IMF, CMF, VGM, RAD)")
     }
 }
 
@@ -114,6 +120,7 @@ enum Song {
     Imf(imf::Imf),
     Cmf(Box<cmf::Cmf>),
     Vgm(vgm::Vgm),
+    Rad(Box<rad::Rad>),
 }
 
 impl Song {
@@ -124,6 +131,7 @@ impl Song {
             Song::Imf(song) => song.step(chip),
             Song::Cmf(song) => song.step(chip),
             Song::Vgm(song) => song.step(chip),
+            Song::Rad(song) => song.step(chip),
         }
     }
 
@@ -131,6 +139,7 @@ impl Song {
         match self {
             Song::Hsc(_) => true,
             Song::Vgm(song) => song.loops(),
+            Song::Rad(song) => song.loops(),
             Song::Dro(_) | Song::Imf(_) | Song::Cmf(_) => false,
         }
     }
@@ -142,6 +151,7 @@ impl Song {
             Song::Imf(song) => song.set_sample_rate(sample_rate),
             Song::Cmf(song) => song.set_sample_rate(sample_rate),
             Song::Vgm(song) => song.set_sample_rate(sample_rate),
+            Song::Rad(song) => song.set_sample_rate(sample_rate),
         }
     }
 
@@ -152,6 +162,7 @@ impl Song {
             Song::Imf(song) => song.rewind(),
             Song::Cmf(song) => song.rewind(chip),
             Song::Vgm(song) => song.rewind(),
+            Song::Rad(song) => song.rewind(chip),
         }
     }
 }
@@ -216,8 +227,8 @@ impl Player {
     }
 
     /// A player built from a borrowed byte slice `data` for any signature-identified format
-    /// (`DRO`, `CMF`, `VGM`, or `.vgz` when the `vgz` feature is enabled), making samples at
-    /// `sample_rate` Hz (0 for the chip's own rate).
+    /// (`DRO`, `CMF`, `RAD`, `VGM`, or `.vgz` when the `vgz` feature is enabled), making
+    /// samples at `sample_rate` Hz (0 for the chip's own rate).
     ///
     /// Formats without a magic header (`IMF`, `WLF`, and `HSC`) require a filename; use
     /// [`Player::new`] or [`Player::with_imf_rate`] for those.
@@ -241,6 +252,11 @@ impl Player {
                     &mut chip,
                 ))),
                 Format::Cmf,
+            )
+        } else if rad::Rad::matches(data) {
+            (
+                Song::Rad(Box::new(rad::Rad::new(data, sample_rate, &mut chip))),
+                Format::Rad,
             )
         } else if vgm::Vgm::matches(data) {
             (
@@ -284,6 +300,9 @@ impl Player {
         } else if cmf::Cmf::matches(&data) {
             let song = cmf::Cmf::new(data, sample_rate, &mut chip);
             (Song::Cmf(Box::new(song)), Format::Cmf, 0)
+        } else if rad::Rad::matches(&data) {
+            let song = rad::Rad::new(&data, sample_rate, &mut chip);
+            (Song::Rad(Box::new(song)), Format::Rad, 0)
         } else if vgm::Vgm::matches(&data) {
             let song = vgm::Vgm::new(data, sample_rate);
             (Song::Vgm(song), Format::Vgm, 0)
@@ -394,7 +413,7 @@ impl Player {
         self.imf_rate
     }
 
-    /// Whether the song has a loop (an HSC module, or a VGM file with a loop offset).
+    /// Whether the song has a loop (an HSC or RAD module, or a VGM file with a loop offset).
     #[must_use]
     pub const fn loops(&self) -> bool {
         self.song.loops()
@@ -412,9 +431,9 @@ impl Player {
         self.max_loops
     }
 
-    /// Caps how many times a looping song (`HSC` or looping `VGM`) wraps before ending and
-    /// playing out its 250 ms tail (`None` loops forever; `Some(0)` plays through once without
-    /// looping; `Some(n)` allows `n` wraps).
+    /// Caps how many times a looping song (`HSC`, `RAD`, or looping `VGM`) wraps before ending
+    /// and playing out its 250 ms tail (`None` loops forever; `Some(0)` plays through once
+    /// without looping; `Some(n)` allows `n` wraps).
     pub fn set_max_loops(&mut self, max_loops: Option<u64>) {
         self.max_loops = max_loops;
     }
@@ -1008,5 +1027,323 @@ mod tests {
         while !vp.is_finished() {
             vp.fill(&mut buf);
         }
+    }
+
+    /// Builds a valid RAD v1.0 (`0x10`) module exercising notes, instrument recall, key-off,
+    /// portamento up/down, tone portamento, volume override & slides, set speed, pattern break,
+    /// and `0x80` order loop jump.
+    fn sample_rad_v1(slow_timer: bool) -> Vec<u8> {
+        let mut rad = Vec::new();
+        rad.extend_from_slice(b"RAD by REALiTY!!");
+        rad.push(0x10);
+        let flags = 0x80 | if slow_timer { 0x40 } else { 0x00 } | 0x04; // desc + speed 4
+        rad.push(flags);
+        rad.extend_from_slice(b"RAD v1.0 test tune\0");
+
+        // Instrument 1: FM lead (car_20, mod_20, car_40, mod_40, car_60, mod_60, car_80, mod_80, fb_con, car_e0, mod_e0).
+        rad.push(1);
+        rad.extend_from_slice(&[
+            0x01, 0x01, 0x00, 0x10, 0xF2, 0xF2, 0x74, 0x74, 0x06, 0x00, 0x00,
+        ]);
+        // Instrument 2: Additive organ (`fb_con = 0x01`).
+        rad.push(2);
+        rad.extend_from_slice(&[
+            0x01, 0x02, 0x04, 0x08, 0xF3, 0xF3, 0x65, 0x65, 0x01, 0x01, 0x02,
+        ]);
+        // Instrument 20 (> 15, exercises 5-bit `inst_hi` bit in v1.0 cell!).
+        rad.push(20);
+        rad.extend_from_slice(&[
+            0x01, 0x01, 0x00, 0x12, 0xF4, 0xF4, 0x55, 0x55, 0x04, 0x00, 0x00,
+        ]);
+        rad.push(0); // end of instruments
+
+        // Order list: pattern 0, pattern 1, then jump back to order 0 (`0x80`).
+        rad.push(3);
+        rad.extend_from_slice(&[0x00, 0x01, 0x80]);
+
+        let table_pos = rad.len();
+        rad.resize(table_pos + 32 * 2, 0);
+
+        let v1_cell = |last_ch: bool, ch: u8, note: u8, oct: u8, inst: u8, fx: u8, param: u8| {
+            let mut out = Vec::with_capacity(4);
+            out.push((if last_ch { 0x80 } else { 0 }) | ch);
+            out.push(((inst & 0x10) << 3) | ((oct & 0x07) << 4) | (note & 0x0F));
+            out.push(((inst & 0x0F) << 4) | (fx & 0x0F));
+            if fx != 0 {
+                out.push(param);
+            }
+            out
+        };
+
+        // Pattern 0 (4 rows at speed 4 = 16 ticks, then breaks to row 2 of pattern 1).
+        let pat0_off = rad.len() as u16;
+        rad.push(0); // row 0
+        rad.extend(v1_cell(false, 0, 9, 4, 1, 0, 0)); // ch 0: A-4, inst 1
+        rad.extend(v1_cell(false, 1, 1, 4, 2, 0xC, 40)); // ch 1: C#4, inst 2, set vol 40
+        rad.extend(v1_cell(true, 4, 5, 3, 20, 0, 0)); // ch 4 (bank 1): F-3, inst 20
+        rad.push(1); // row 1
+        rad.extend(v1_cell(false, 0, 0, 0, 0, 0x1, 12)); // ch 0: porta up
+        rad.extend(v1_cell(true, 1, 0, 0, 0, 0xA, 5)); // ch 1: vol slide down (-5/tick)
+        rad.push(2); // row 2
+        rad.extend(v1_cell(false, 0, 12, 4, 0, 0x3, 30)); // ch 0: C-5 target, tone porta (recall inst)
+        rad.extend(v1_cell(true, 1, 0, 0, 0, 0xA, 58)); // ch 1: vol slide up (+8/tick)
+        rad.push(0x80 | 3); // row 3 (last row)
+        rad.extend(v1_cell(true, 0, 0, 0, 0, 0xD, 2)); // pattern break to row 2 of next pattern
+
+        // Pattern 1 (starts at row 2, sets speed 2 -> 2 rows * 2 ticks = 4 ticks, then breaks).
+        let pat1_off = rad.len() as u16;
+        rad.push(2); // row 2
+        rad.extend(v1_cell(false, 0, 0, 0, 0, 0x2, 10)); // ch 0: porta down
+        rad.extend(v1_cell(false, 1, 5, 4, 0, 0x5, 54)); // ch 1: tone porta + vol slide (+4/tick)
+        rad.extend(v1_cell(true, 2, 7, 4, 1, 0xF, 2)); // ch 2: G-4, set speed = 2
+        rad.push(0x80 | 3); // row 3 (last row)
+        rad.extend(v1_cell(false, 0, 15, 0, 0, 0, 0)); // ch 0: key-off
+        rad.extend(v1_cell(false, 1, 15, 0, 0, 0, 0)); // ch 1: key-off
+        rad.extend(v1_cell(true, 2, 15, 0, 0, 0xD, 0)); // ch 2: key-off + pattern break to row 0
+
+        rad[table_pos..table_pos + 2].copy_from_slice(&pat0_off.to_le_bytes());
+        rad[table_pos + 2..table_pos + 4].copy_from_slice(&pat1_off.to_le_bytes());
+        rad
+    }
+
+    /// Builds a valid RAD v2.1 (`0x21`) module with custom 250 BPM (100 Hz), 2-op, 4-op OPL3,
+    /// and MIDI instruments (with embedded riff data), bank 0 & bank 1 channel routing, octave-
+    /// crossing portamento, and `0x81` loop jump to order 1.
+    fn sample_rad_v2() -> Vec<u8> {
+        let mut rad = Vec::new();
+        rad.extend_from_slice(b"RAD by REALiTY!!");
+        rad.push(0x21);
+        rad.push(0x20 | 0x03); // BPM present + initial speed 3
+        rad.extend_from_slice(&250u16.to_le_bytes()); // 250 BPM -> 100 Hz tick rate
+        rad.extend_from_slice(b"RAD v2.1 OPL3 test\0");
+
+        // Instrument 1: 2-op FM, panned left (`(1 << 3) | 0 = 0x08`).
+        rad.push(1);
+        rad.push(4);
+        rad.extend_from_slice(b"Lead");
+        let mut body1 = [0u8; 24];
+        body1[0] = 0x08; // alg 0 (2-op FM), left speaker only
+        body1[1] = 0x06; // fb1 = 6
+        body1[2] = 0x01; // detune = 1
+        body1[3] = 0x3F; // volume = 63
+        body1[4..9].copy_from_slice(&[0x01, 0x10, 0xF2, 0x54, 0x00]); // mod1
+        body1[9..14].copy_from_slice(&[0x01, 0x00, 0xF4, 0x44, 0x01]); // car1
+        rad.extend_from_slice(&body1);
+
+        // Instrument 42: 4-op FM-FM (`alg = 2`) with embedded riff (`0x80 | 0x02`).
+        rad.push(42);
+        rad.push(6);
+        rad.extend_from_slice(b"FourOp");
+        let mut body42 = [0u8; 24];
+        body42[0] = 0x80 | 0x02; // has_riff + alg 2 (4-op FM-FM), both speakers
+        body42[1] = 0x35; // fb1 = 5, fb2 = 3
+        body42[3] = 60; // volume = 60
+        body42[4..9].copy_from_slice(&[0x01, 0x14, 0xF2, 0x64, 0x00]); // mod1
+        body42[9..14].copy_from_slice(&[0x01, 0x0C, 0xF2, 0x64, 0x00]); // car1
+        body42[14..19].copy_from_slice(&[0x02, 0x10, 0xF3, 0x54, 0x02]); // mod2
+        body42[19..24].copy_from_slice(&[0x01, 0x00, 0xF4, 0x45, 0x00]); // car2
+        rad.extend_from_slice(&body42);
+        rad.extend_from_slice(&3u16.to_le_bytes()); // 3-byte riff payload
+        rad.extend_from_slice(&[0x80, 0x80, 0x00]);
+
+        // Instrument 127: MIDI instrument (`alg = 7`), safely ignored by OPL synth.
+        rad.push(127);
+        rad.push(4);
+        rad.extend_from_slice(b"Midi");
+        rad.extend_from_slice(&[0x07, 0, 0, 0, 1, 63]);
+
+        rad.push(0); // end of instruments
+
+        // Order list: order 0 (intro pattern 0), order 1 (looped pattern 1), order 2 (`0x81` -> jump to order 1).
+        rad.push(3);
+        rad.extend_from_slice(&[0x00, 0x01, 0x81]);
+
+        // Pattern 0 (2 rows at speed 3 = 6 ticks at 100 Hz = 60 ms).
+        let mut pat0 = Vec::new();
+        pat0.push(0); // row 0
+        // ch 0: note C-4 (`note=12, oct=4`), inst 1
+        pat0.extend_from_slice(&[0x40 | 0x20, 0x4C, 1]);
+        // ch 3 (bank 1 OPL ch 9..12): note A-4 (`note=9, oct=4`), 4-op inst 42
+        pat0.extend_from_slice(&[0x40 | 0x20 | 0x03, 0x49, 42]);
+        // ch 7 (bank 0 OPL ch 7): note E-4 (`note=4, oct=4`), inst 1, fx 0xC vol 32
+        pat0.extend_from_slice(&[0x80 | 0x40 | 0x20 | 0x10 | 0x07, 0x44, 1, 0x0C, 32]);
+        pat0.push(0x80 | 0x01); // row 1 (last)
+        // ch 0: slide up across octave (`686 + 20` -> octave 5!), ch 8: MIDI inst 127 + break
+        pat0.extend_from_slice(&[0x10, 0x01, 20]);
+        pat0.extend_from_slice(&[0x80 | 0x40 | 0x20 | 0x10 | 0x08, 0x49, 127, 0x0D, 0]);
+
+        rad.push(0);
+        rad.extend_from_slice(&(pat0.len() as u16).to_le_bytes());
+        rad.extend_from_slice(&pat0);
+
+        // Pattern 1 (2 rows at speed 3 = 6 ticks at 100 Hz = 60 ms per loop).
+        let mut pat1 = Vec::new();
+        pat1.push(0); // row 0: ch 3 slides down across octave from C#4 (`363 - 25` -> octave 3)
+        pat1.extend_from_slice(&[0x80 | 0x40 | 0x10 | 0x03, 0x41, 0x02, 25]);
+        pat1.push(0x80 | 0x01); // row 1 (last): key-off ch 3 + pattern break
+        pat1.extend_from_slice(&[0x80 | 0x40 | 0x10 | 0x03, 0x0F, 0x0D, 0]);
+
+        rad.push(1);
+        rad.extend_from_slice(&(pat1.len() as u16).to_le_bytes());
+        rad.extend_from_slice(&pat1);
+
+        rad.push(0xFF); // end of patterns
+        rad.push(0xFF); // end of riffs
+        rad
+    }
+
+    #[test]
+    fn rad_v1_plays_effects_breaks_loops_and_seeks_exact() {
+        let data = sample_rad_v1(false);
+        let mut player = Player::from_slice(&data, 10_000).unwrap();
+        assert_eq!(player.format(), Format::Rad);
+        assert_eq!(player.format().name(), "RAD");
+        assert!(player.loops());
+        player.set_max_loops(Some(0));
+
+        // 20 ticks at 50 Hz = 4,000 frames + 2,500 tail frames = 6,500 frames.
+        let mut once = vec![0i16; 2 * 10_000];
+        player.fill(&mut once);
+        assert!(player.is_finished());
+        assert_eq!(player.loop_count(), 0);
+        assert_eq!(player.position_frames(), 6_500);
+        assert!(once[..2 * 4_000].iter().any(|&s| s.abs() > 500));
+
+        // Rewind and seek_frames reproduce exact samples.
+        player.rewind();
+        let mut replayed = vec![0i16; 2 * 10_000];
+        player.fill(&mut replayed);
+        assert_eq!(once, replayed);
+
+        let mut seeker = Player::new("track.rad", data.clone(), 10_000).unwrap();
+        seeker.set_max_loops(Some(0));
+        seeker.seek_frames(2_345);
+        let mut chunk = [0i16; 2 * 400];
+        seeker.fill(&mut chunk);
+        assert_eq!(&chunk[..], &once[2 * 2_345..2 * (2_345 + 400)]);
+        seeker.seek_frames(500);
+        seeker.fill(&mut chunk);
+        assert_eq!(&chunk[..], &once[2 * 500..2 * (500 + 400)]);
+
+        // With `set_max_loops(Some(2))`, wraps twice via `0x80` order jump:
+        // Pass 0 = 20 ticks (4,000 frames); pattern 1 sets speed = 2 via `0xF`, so loops 1 & 2
+        // each run 6 rows * 2 ticks = 12 ticks (2,400 frames) + 2,500 tail = 11,300 frames.
+        let mut looping = Player::from_slice(&data, 10_000).unwrap();
+        looping.set_max_loops(Some(2));
+        let mut multi = vec![0i16; 2 * 20_000];
+        looping.fill(&mut multi);
+        assert!(looping.is_finished());
+        assert_eq!(looping.loop_count(), 2);
+        assert_eq!(looping.position_frames(), 4_000 + 2 * 2_400 + 2_500);
+
+        // Slow-timer flag (`0x40`) switches tick rate from 50 Hz to 18.2 Hz (`5 / 91` s/tick).
+        let slow = sample_rad_v1(true);
+        let mut slow_player = Player::from_slice(&slow, 9_100).unwrap();
+        slow_player.set_max_loops(Some(0));
+        let mut slow_buf = vec![0i16; 2 * 20_000];
+        slow_player.fill(&mut slow_buf);
+        assert!(slow_player.is_finished());
+        // 20 ticks * (9100 * 5 / 91 = 500 frames/tick) = 10,000 + 2,275 tail = 12,275 frames.
+        assert_eq!(slow_player.position_frames(), 12_275);
+    }
+
+    #[test]
+    fn rad_v2_plays_opl3_four_op_custom_bpm_and_order_jumps() {
+        let data = sample_rad_v2();
+        let mut player = Player::from_slice(&data, 10_000).unwrap();
+        assert_eq!(player.format(), Format::Rad);
+        assert!(player.chip().is_opl3_mode());
+
+        // Advance 1 tick into pattern 0 so buffered opening row writes have landed on the chip.
+        let mut tick_buf = [0i16; 2 * 100];
+        player.fill(&mut tick_buf);
+
+        // RAD ch 0 -> OPL ch 0 (left speaker only); RAD ch 3 -> OPL ch 9..12 (4-op pair bit 3).
+        assert_eq!(player.chip().four_op_mask(), 1 << 3);
+        let ch0 = player.chip().channel_state(0).unwrap();
+        assert!(ch0.key_on && ch0.left_enabled && !ch0.right_enabled);
+        let ch9 = player.chip().channel_state(9).unwrap();
+        assert!(ch9.is_four_op && ch9.key_on);
+
+        // Rewind, allow 2 loops (`0x81` jumps back to order 1, skipping intro order 0!):
+        // Pass 0: order 0 (6 ticks) + order 1 (6 ticks) = 12 ticks
+        // Loop 1: order 1 (6 ticks)
+        // Loop 2: order 1 (6 ticks)
+        // Total = 24 ticks at 100 Hz (2,400 frames) + 2,500 tail = 4,900 frames.
+        player.rewind();
+        player.set_max_loops(Some(2));
+        let mut out = vec![0i16; 2 * 8_000];
+        player.fill(&mut out);
+        assert!(player.is_finished());
+        assert_eq!(player.loop_count(), 2);
+        assert_eq!(player.position_frames(), 4_900);
+        assert!(out[..2 * 2_400].iter().any(|&s| s.abs() > 500));
+    }
+
+    #[test]
+    fn rad_rejects_malformed_and_truncated_headers_cleanly() {
+        let valid_v1 = sample_rad_v1(false);
+        let valid_v2 = sample_rad_v2();
+
+        // Every strict prefix smaller than the header/table boundary is rejected without panicking,
+        // and any prefix that happens to form a valid sub-container plays cleanly to completion.
+        for len in 0..valid_v1.len() {
+            if let Ok(mut p) = Player::from_slice(&valid_v1[..len], 8_000) {
+                p.set_max_loops(Some(0));
+                let mut buf = [0i16; 2 * 256];
+                while !p.is_finished() {
+                    p.fill(&mut buf);
+                }
+            }
+        }
+        for len in 0..valid_v2.len() {
+            if let Ok(mut p) = Player::from_slice(&valid_v2[..len], 8_000) {
+                p.set_max_loops(Some(0));
+                let mut buf = [0i16; 2 * 256];
+                while !p.is_finished() {
+                    p.fill(&mut buf);
+                }
+            }
+        }
+
+        // Unsupported version bytes.
+        for bad_ver in [0x00u8, 0x11, 0x20, 0x22, 0xFF] {
+            let mut bad = valid_v2.clone();
+            bad[16] = bad_ver;
+            assert_eq!(Player::from_slice(&bad, 44_100).err(), Some(UnknownFormat));
+        }
+
+        // Truncated BPM word in v2.1 (`flags = 0x26`, only 19 bytes).
+        let mut cut_bpm = b"RAD by REALiTY!!\x21\x26".to_vec();
+        cut_bpm.push(0xFA);
+        assert!(Player::from_slice(&cut_bpm, 44_100).is_err());
+
+        // Unterminated description string.
+        let no_nul = b"RAD by REALiTY!!\x10\x84unterminated".to_vec();
+        assert!(Player::from_slice(&no_nul, 44_100).is_err());
+
+        // Out-of-range instrument ID (`32` in v1.0, `128` in v2.1).
+        let mut bad_inst_v1 = b"RAD by REALiTY!!\x10\x06".to_vec();
+        bad_inst_v1.push(32);
+        bad_inst_v1.extend_from_slice(&[0u8; 80]);
+        assert!(Player::from_slice(&bad_inst_v1, 44_100).is_err());
+
+        let mut bad_inst_v2 = b"RAD by REALiTY!!\x21\x06\x00".to_vec();
+        bad_inst_v2.push(128);
+        bad_inst_v2.extend_from_slice(&[0u8; 40]);
+        assert!(Player::from_slice(&bad_inst_v2, 44_100).is_err());
+
+        // Order list consisting solely of cyclic jump markers (`[0x81, 0x80]`) never hangs.
+        let mut jump_cycle = b"RAD by REALiTY!!\x21\x06\x00".to_vec();
+        jump_cycle.push(0); // 0 instruments
+        jump_cycle.push(2); // 2 orders
+        jump_cycle.extend_from_slice(&[0x81, 0x80]);
+        jump_cycle.push(0xFF); // 0 patterns
+        let mut cycle_player = Player::from_slice(&jump_cycle, 8_000).unwrap();
+        assert!(!cycle_player.loops());
+        let mut buf = [0i16; 2 * 3_000];
+        cycle_player.fill(&mut buf);
+        assert!(cycle_player.is_finished());
+        assert_eq!(cycle_player.position_frames(), 2_000);
     }
 }

@@ -20,8 +20,9 @@ as a game of the time did, and take stereo samples at your game's own rate.
   the rhythm instruments with their noise, the timers and the status register.
 
 - **Music files.** `music::Player` plays DOSBox's DRO captures (v0.1 and v2.0), id Software's
-  IMF and WLF music, HSC-Tracker modules, Creative Music Format (CMF) files, and VGM logs
-  (plus `.vgz` with the optional `vgz` feature), with seeking, rewinding, and loop limits.
+  IMF and WLF music, HSC-Tracker modules, Creative Music Format (CMF) files, Reality AdLib
+  Tracker (RAD v1.0 and v2.1) modules, and VGM logs (plus `.vgz` with the optional `vgz`
+  feature), with seeking, rewinding, and loop limits.
 
 - **Fast.** 39+ times real time on one core with all 18 channels sounding, in less time than
   opal built by gcc or clang (see [Performance](docs/performance.md)).
@@ -35,7 +36,7 @@ as a game of the time did, and take stereo samples at your game's own rate.
 
 ```toml
 [dependencies]
-opal_nrp = "0.2"
+opal_nrp = "0.3"
 ```
 
 ## Quick start

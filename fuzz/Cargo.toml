@@ -1,0 +1,28 @@
+[package]
+name = "opal_nrp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+opal_nrp = { path = "..", features = ["vgz"] }
+
+[workspace]
+
+[[bin]]
+name = "music_player"
+path = "fuzz_targets/music_player.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chip_state"
+path = "fuzz_targets/chip_state.rs"
+test = false
+doc = false
+bench = false

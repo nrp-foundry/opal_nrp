@@ -39,3 +39,8 @@ operator's key scale level from its channel's pitch. These change only when a re
 written, so opal_nrp works them out then, and each sample reads them. The vibrato's step and
 the tremolo's level, the same for every operator in a sample, are found once a sample. The
 output is unchanged (see [Verification](verification.md)).
+
+In `music::Player`, tracker formats such as `HSC` and `RAD` (v1.0 and v2.1) pre-decode
+instrument patches and sparse pattern rows on load into fixed channel arrays, so real-time
+audio callbacks (`fill`, `fill_f32`, `fill_planar_f32`, and `seek_frames`) advance rows and
+ticks with `O(1)` cell lookups and zero heap allocations per buffer.
